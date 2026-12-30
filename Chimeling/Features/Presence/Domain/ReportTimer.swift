@@ -117,13 +117,16 @@ final class ReportTimer {
             case .success:
                 retryDelay = PresenceTiming.retryStart
                 cancelRetry()
+                onFinished?(result)
+            case .failure(.superseded):
+                // Leave retry state alone and check for a newer report below.
+                break
             case .failure:
                 onFinished?(result)
                 scheduleRetry()
                 breakLoop()
                 return
             }
-            onFinished?(result)
             if !dirty { break }
         }
         breakLoop()

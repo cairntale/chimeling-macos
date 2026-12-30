@@ -1,11 +1,14 @@
 import Foundation
 
 enum RunError: Error, Equatable, Sendable {
+    case superseded
     case auth
     case failed(String)
 
     var message: String {
         switch self {
+        case .superseded:
+            "Presence report superseded"
         case .auth:
             "Presence authorization failed"
         case .failed(let message):
@@ -98,7 +101,7 @@ final class ReportRunner {
     private func runThrowing() async throws {
         var loops = 0
         while true {
-            guard isSignedIn() else { return }
+            guard isSignedIn() else { throw RunError.superseded }
             let presence = livePresence.current
 
             // Decided before registration, because registering an app uploads its name and icon.
@@ -107,11 +110,12 @@ final class ReportRunner {
                 return
             }
 
+            let userID = registration.currentUserID()
             let outcome = try await registration.run(for: presence)
-            guard isSignedIn() else { return }
+            guard isSignedIn(), registration.currentUserID() == userID else { throw RunError.superseded }
             if outcome.alreadySatisfied {
                 _ = try await registration.ensureDeviceID()
-                guard isSignedIn() else { return }
+                guard isSignedIn(), registration.currentUserID() == userID else { throw RunError.superseded }
                 if PresenceFilter.decide(livePresence.current, filter: filter) == .clear {
                     try await clearThrowing()
                     return
@@ -128,7 +132,7 @@ final class ReportRunner {
     }
 
     private func report(_ presence: Presence, appID: String?) async throws {
-        guard let deviceID = try registration.cachedDeviceID(), !deviceID.isEmpty else {
+        guard let deviceID = try registration.cachedDeviceID() else {
             throw RunError.failed("device id is missing")
         }
         let status: Operations.ReportDevicePresence.Input.Body.JsonPayload.StatusPayload =
@@ -150,6 +154,7 @@ final class ReportRunner {
                 body: .json(.init(status: status, activity: activity))
             )
         )
+        try registration.requireCurrentDevice(deviceID)
         try await interpretReport(output, identifier: presence.activity?.identifier)
     }
 
@@ -168,9 +173,9 @@ final class ReportRunner {
 
     /// Does not consult the filter. Sign-out has to clear a presence the filter would still report.
     private func clearThrowing() async throws {
-        let deviceID = try registration.cachedDeviceID()
-        guard let deviceID, !deviceID.isEmpty else { return }
+        guard let deviceID = try registration.cachedDeviceID() else { return }
         let output = try await client.clearDevicePresence(.init(path: .init(deviceId: deviceID)))
+        guard try registration.cachedDeviceID() == deviceID else { throw RunError.superseded }
         try await interpretClear(output)
     }
 
@@ -181,11 +186,11 @@ final class ReportRunner {
         switch output {
         case .noContent:
             return
-        case .unauthorized, .forbidden:
+        case .unauthorized:
             throw RunError.auth
-        case .notFound:
-            try? await registration.invalidateDevice()
-            throw RunError.failed("device 404")
+        case .forbidden, .notFound:
+            try await registration.invalidateDevice()
+            throw RegistrationError.deviceReplaced
         case .unprocessableContent:
             if let identifier {
                 try? registration.invalidateApp(identifier: identifier)
@@ -202,7 +207,9 @@ final class ReportRunner {
         switch output {
         case .noContent, .notFound:
             return
-        case .unauthorized, .forbidden:
+        case .forbidden:
+            try await registration.invalidateDevice()
+        case .unauthorized:
             throw RunError.auth
         case .badRequest:
             throw RunError.failed("clear presence failed: 400")
@@ -220,6 +227,8 @@ final class ReportRunner {
 
     private func classify(_ error: RegistrationError) -> RunError {
         switch error {
+        case .superseded:
+            .superseded
         case .unauthorized:
             .auth
         default:

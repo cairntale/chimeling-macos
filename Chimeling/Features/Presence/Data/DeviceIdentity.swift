@@ -6,30 +6,42 @@ enum DeviceIdentity {
         var status: OSStatus
     }
 
-    private static let account = "device_id"
-    private static var remembered: String?
+    private static let legacyAccount = "device_id"
+    private static var remembered: (account: String, id: String)?
 
-    static func load() throws -> String? {
-        if let remembered {
-            return remembered
+    private static func account(for userID: String) -> String {
+        "\(legacyAccount):\(userID)"
+    }
+
+    static func load(for userID: String) throws -> String? {
+        let account = account(for: userID)
+        if let remembered, remembered.account == account {
+            return remembered.id
         }
-        let id = try read()
-        remembered = id
+        if let id = try read(account) {
+            remembered = (account, id)
+            return id
+        }
+
+        // Adopt the legacy item locally. Normal device requests handle an ownership mismatch.
+        guard let id = try read(legacyAccount) else { return nil }
+        let update = [kSecAttrAccount as String: account]
+        let status = SecItemUpdate(baseQuery(legacyAccount) as CFDictionary, update as CFDictionary)
+        guard status == errSecSuccess else { throw Failure(status: status) }
+        try verify(id, account: account)
         return id
     }
 
-    static func save(_ id: String) throws {
-        if remembered == id { return }
-        if try read() == id {
-            remembered = id
+    static func save(_ id: String, for userID: String) throws {
+        let account = account(for: userID)
+        if try read(account) == id {
+            remembered = (account, id)
             return
         }
 
-        guard let data = id.data(using: .utf8) else {
-            throw Failure(status: errSecDecode)
-        }
+        let data = Data(id.utf8)
 
-        var query = baseQuery()
+        var query = baseQuery(account)
         let update: [String: Any] = [kSecValueData as String: data]
         let status = SecItemUpdate(query as CFDictionary, update as CFDictionary)
         switch status {
@@ -46,22 +58,28 @@ enum DeviceIdentity {
             throw Failure(status: status)
         }
 
-        guard try read() == id else {
-            throw Failure(status: errSecInternalError)
-        }
-        remembered = id
+        try verify(id, account: account)
     }
 
-    static func delete() throws {
+    private static func verify(_ id: String, account: String) throws {
         remembered = nil
-        let status = SecItemDelete(baseQuery() as CFDictionary)
+        guard try read(account) == id else {
+            throw Failure(status: errSecInternalError)
+        }
+        remembered = (account, id)
+    }
+
+    static func delete(for userID: String) throws {
+        let account = account(for: userID)
+        if remembered?.account == account { remembered = nil }
+        let status = SecItemDelete(baseQuery(account) as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else {
             throw Failure(status: status)
         }
     }
 
-    private static func read() throws -> String? {
-        var query = baseQuery()
+    private static func read(_ account: String) throws -> String? {
+        var query = baseQuery(account)
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
 
@@ -83,7 +101,7 @@ enum DeviceIdentity {
         }
     }
 
-    private static func baseQuery() -> [String: Any] {
+    private static func baseQuery(_ account: String) -> [String: Any] {
         [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: Bundle.main.bundleIdentifier ?? "com.cairntale.Chimeling",

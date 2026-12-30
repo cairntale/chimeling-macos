@@ -43,11 +43,6 @@ final class RegistrationCache {
         try discardAndCreateEmpty(deviceID: deviceID)
     }
 
-    func reset(deviceID: String) throws {
-        let name = try fetchDevice()?.name ?? ""
-        try discardAndCreateEmpty(deviceID: deviceID, name: name)
-    }
-
     func cachedDevice() throws -> CachedDevice? {
         try fetchDevice().map {
             CachedDevice(id: $0.id, platform: $0.platform, name: $0.name)
@@ -140,13 +135,13 @@ final class RegistrationCache {
             && device.id == deviceID
     }
 
-    private func discardAndCreateEmpty(deviceID: String, name: String = "") throws {
+    private func discardAndCreateEmpty(deviceID: String) throws {
         try wipeAll()
         context.insert(
             DeviceRecord(
                 id: deviceID,
                 platform: Self.platform,
-                name: name,
+                name: "",
                 version: Self.version
             )
         )

@@ -7,21 +7,23 @@ struct RegistrationOutcome: Sendable {
 }
 
 enum RegistrationError: Error, LocalizedError {
+    case superseded
     case unauthorized
-    case deviceNotFound
+    case deviceReplaced
     case iconUnprocessable
     case iconMissing
     case cacheUnavailable
     case keychain(OSStatus)
     case requestFailed(operation: String, status: Int)
-    case transport(String)
 
     var errorDescription: String? {
         switch self {
+        case .superseded:
+            "Registration superseded"
         case .unauthorized:
             "Presence authorization failed"
-        case .deviceNotFound:
-            "Device not found"
+        case .deviceReplaced:
+            "Device registration changed, retry required"
         case .iconUnprocessable:
             "Icon was not accepted"
         case .iconMissing:
@@ -32,8 +34,6 @@ enum RegistrationError: Error, LocalizedError {
             "Keychain failed: \(status)"
         case .requestFailed(let operation, let status):
             "\(operation) failed: \(status)"
-        case .transport(let message):
-            message
         }
     }
 }
@@ -42,53 +42,69 @@ final class Registration {
     private let client: any APIProtocol
     private let cache: RegistrationCache
     private let icons: AppIconProvider
-    private var repairedDeviceID: String?
-    private var nameSynced = false
+    let currentUserID: () -> String?
+    private var appsLoadedForDeviceID: String?
     /// Accepted by the server, not in the Keychain yet.
-    private var pendingDevice: (id: String, name: String)?
-    private var deviceIDTask: Task<String, Error>?
+    private var pendingDevices: [String: (id: String, name: String)] = [:]
+    private var deviceIDTasks: [String: Task<String, Error>] = [:]
 
-    init(client: any APIProtocol, cache: RegistrationCache, icons: AppIconProvider) {
+    init(
+        client: any APIProtocol,
+        cache: RegistrationCache,
+        icons: AppIconProvider,
+        currentUserID: @escaping () -> String?
+    ) {
         self.client = client
         self.cache = cache
         self.icons = icons
+        self.currentUserID = currentUserID
     }
 
     func cachedDeviceID() throws -> String? {
-        try keychain { try DeviceIdentity.load() }
+        guard let userID = currentUserID() else { return nil }
+        return try keychain { try DeviceIdentity.load(for: userID) }
     }
 
     func ensureDeviceID() async throws -> String {
-        if let deviceIDTask {
-            return try await deviceIDTask.value
-        }
-        let task = Task { @MainActor in
-            defer { self.deviceIDTask = nil }
-            return try await self.loadOrRegisterDeviceID()
-        }
-        deviceIDTask = task
-        return try await task.value
-    }
-
-    private func loadOrRegisterDeviceID() async throws -> String {
-        if let id = try cachedDeviceID(), !id.isEmpty {
-            pendingDevice = nil
+        guard let userID = currentUserID() else { throw RegistrationError.unauthorized }
+        if let id = try cachedDeviceID() {
+            pendingDevices[userID] = nil
             try cache.load(deviceID: id)
+            if appsLoadedForDeviceID != id { appsLoadedForDeviceID = nil }
             return id
         }
-        if let pendingDevice {
-            try commitPendingDevice(pendingDevice.id, name: pendingDevice.name)
-            return pendingDevice.id
+        if let pending = pendingDevices[userID] {
+            try commitPendingDevice(pending.id, name: pending.name, for: userID)
+            return pending.id
         }
 
+        let task: Task<String, Error>
+        if let existing = deviceIDTasks[userID] {
+            task = existing
+        } else {
+            task = Task { @MainActor in
+                defer { self.deviceIDTasks[userID] = nil }
+                return try await self.registerDevice(for: userID)
+            }
+            deviceIDTasks[userID] = task
+        }
+        let result = await task.result
+        guard currentUserID() == userID else { throw RegistrationError.superseded }
+        return try result.get()
+    }
+
+    private func registerDevice(for userID: String) async throws -> String {
+        guard currentUserID() == userID else { throw RegistrationError.superseded }
         let name = DeviceName.current
+        // TODO: Switching accounts before token lookup may register an extra device for the new user.
         let output = try await client.registerDevice(
             .init(body: .json(.init(name: name, platform: .darwin)))
         )
         switch output {
         case .created(let created):
             let device = try created.body.json
-            try commitPendingDevice(device.id, name: name)
+            guard device.userId == userID else { throw RegistrationError.superseded }
+            try commitPendingDevice(device.id, name: name, for: userID)
             return device.id
         case .unauthorized:
             throw RegistrationError.unauthorized
@@ -100,24 +116,19 @@ final class Registration {
     }
 
     func syncDeviceName() async throws {
-        guard !nameSynced else { return }
         let deviceID = try await ensureDeviceID()
         let name = DeviceName.current
-        if try cache.cachedDevice()?.name == name {
-            nameSynced = true
-            return
-        }
+        if try cache.cachedDevice()?.name == name { return }
         let output = try await client.updateDevice(
             .init(path: .init(deviceId: deviceID), body: .json(.init(name: name)))
         )
+        try requireCurrentDevice(deviceID)
         switch output {
         case .ok:
             try cache.setDeviceName(name)
-            nameSynced = true
-        case .notFound:
+        case .forbidden, .notFound:
             try await invalidateDevice()
-            nameSynced = true
-        case .unauthorized, .forbidden:
+        case .unauthorized:
             throw RegistrationError.unauthorized
         case .badRequest:
             throw RegistrationError.requestFailed(operation: "updateDevice", status: 400)
@@ -133,13 +144,18 @@ final class Registration {
         return try await run(activity: activity)
     }
 
+    // During a switch, Clerk and the single-device SwiftData cache can change at different times.
+    func requireCurrentDevice(_ id: String) throws {
+        guard try cachedDeviceID() == id, try cache.cachedDevice()?.id == id else {
+            throw RegistrationError.superseded
+        }
+    }
+
     func invalidateDevice() async throws {
-        pendingDevice = nil
-        try keychain { try DeviceIdentity.delete() }
-        nameSynced = false
-        let deviceID = try await ensureDeviceID()
-        try cache.reset(deviceID: deviceID)
-        repairedDeviceID = deviceID
+        guard let userID = currentUserID() else { throw RegistrationError.superseded }
+        pendingDevices[userID] = nil
+        try keychain { try DeviceIdentity.delete(for: userID) }
+        _ = try await ensureDeviceID()
     }
 
     func invalidateApp(identifier: String) throws {
@@ -147,14 +163,26 @@ final class Registration {
     }
 
     private func run(activity: FocusedActivity) async throws -> RegistrationOutcome {
+        let userID = currentUserID()
+        let initialID = try await ensureDeviceID()
         var didWork = false
-        try await ensureLoaded(&didWork)
+        if appsLoadedForDeviceID != initialID, try cache.appsEmpty() {
+            try await hydrate(deviceID: initialID)
+            didWork = true
+        }
+        // Hydration can replace a device rejected by the server.
+        guard currentUserID() == userID else { throw RegistrationError.superseded }
+        guard let deviceID = try cache.cachedDevice()?.id else {
+            throw RegistrationError.cacheUnavailable
+        }
+        guard try cachedDeviceID() == deviceID else { throw RegistrationError.superseded }
+        appsLoadedForDeviceID = deviceID
 
         let png = icons.png(for: activity.identifier)
         let iconHash = png.map(SHA256Hex.hash)
 
         if let hash = iconHash, let png {
-            didWork = try await ensureIcon(hash: hash, png: png) || didWork
+            didWork = try await ensureIcon(hash: hash, png: png, deviceID: deviceID) || didWork
         }
 
         let existing = try cache.findApp(identifier: activity.identifier)
@@ -166,9 +194,6 @@ final class Registration {
             }
         }
 
-        guard let deviceID = try cache.cachedDevice()?.id else {
-            throw RegistrationError.cacheUnavailable
-        }
         let row: CachedApp
         if let existing {
             row = try await patchApp(deviceID: deviceID, existing: existing, activity: activity, iconHash: iconHash)
@@ -178,25 +203,9 @@ final class Registration {
         return RegistrationOutcome(alreadySatisfied: false, appID: row.appID)
     }
 
-    private func ensureLoaded(_ didWork: inout Bool) async throws {
-        let deviceID = try await ensureDeviceID()
-        try cache.load(deviceID: deviceID)
-
-        let checkEmpty: Bool
-        if repairedDeviceID != deviceID {
-            repairedDeviceID = deviceID
-            checkEmpty = true
-        } else {
-            checkEmpty = false
-        }
-        if checkEmpty, try cache.appsEmpty() {
-            didWork = true
-            try await hydrate(deviceID: deviceID)
-        }
-    }
-
     private func hydrate(deviceID: String) async throws {
         let output = try await client.listApps(.init(path: .init(deviceId: deviceID)))
+        try requireCurrentDevice(deviceID)
         switch output {
         case .ok(let ok):
             let apps = try ok.body.json
@@ -210,21 +219,22 @@ final class Registration {
             }
             let icons = cached.compactMap(\.iconHash)
             try cache.replace(apps: cached, iconHashes: icons)
-        case .notFound:
+        case .forbidden, .notFound:
             try await invalidateDevice()
-        case .unauthorized, .forbidden:
+        case .unauthorized:
             throw RegistrationError.unauthorized
         case .undocumented(let status, _):
             try reject("listApps", status: status)
         }
     }
 
-    private func ensureIcon(hash: String, png: Data) async throws -> Bool {
+    private func ensureIcon(hash: String, png: Data, deviceID: String) async throws -> Bool {
         if try cache.hasIcon(hash) {
             return false
         }
 
         let head = try await client.checkIconExistence(.init(path: .init(hash: hash)))
+        try requireCurrentDevice(deviceID)
         switch head {
         case .ok:
             try cache.addIcon(hash)
@@ -238,6 +248,7 @@ final class Registration {
         try cache.dropIcon(hash)
 
         let posted = try await client.registerIcon(.init(body: .png(HTTPBody(png))))
+        try requireCurrentDevice(deviceID)
         switch posted {
         case .created, .conflict:
             try cache.addIcon(hash)
@@ -263,6 +274,7 @@ final class Registration {
                 body: .json(.init(name: activity.name, identifier: activity.identifier, iconHash: iconHash))
             )
         )
+        try requireCurrentDevice(deviceID)
         switch output {
         case .created(let created):
             let app = try created.body.json
@@ -274,15 +286,15 @@ final class Registration {
             )
             try cache.upsert(row)
             return row
-        case .notFound:
+        case .forbidden, .notFound:
             try await invalidateDevice()
-            throw RegistrationError.deviceNotFound
+            throw RegistrationError.deviceReplaced
         case .unprocessableContent:
             if let iconHash {
                 try cache.dropIcon(iconHash)
             }
             throw RegistrationError.iconMissing
-        case .unauthorized, .forbidden:
+        case .unauthorized:
             throw RegistrationError.unauthorized
         case .badRequest:
             throw RegistrationError.requestFailed(operation: "registerApp", status: 400)
@@ -303,6 +315,7 @@ final class Registration {
                 body: .json(.init(name: activity.name, iconHash: iconHash))
             )
         )
+        try requireCurrentDevice(deviceID)
         switch output {
         case .ok:
             let row = CachedApp(
@@ -316,12 +329,15 @@ final class Registration {
         case .notFound:
             try cache.dropApp(identifier: activity.identifier)
             return try await registerApp(deviceID: deviceID, activity: activity, iconHash: iconHash)
+        case .forbidden:
+            try await invalidateDevice()
+            throw RegistrationError.deviceReplaced
         case .unprocessableContent:
             if let iconHash {
                 try cache.dropIcon(iconHash)
             }
             throw RegistrationError.iconMissing
-        case .unauthorized, .forbidden:
+        case .unauthorized:
             throw RegistrationError.unauthorized
         case .badRequest:
             throw RegistrationError.requestFailed(operation: "updateApp", status: 400)
@@ -330,12 +346,14 @@ final class Registration {
         }
     }
 
-    private func commitPendingDevice(_ id: String, name: String) throws {
-        pendingDevice = (id, name)
-        try keychain { try DeviceIdentity.save(id) }
-        pendingDevice = nil
+    private func commitPendingDevice(_ id: String, name: String, for userID: String) throws {
+        pendingDevices[userID] = (id, name)
+        try keychain { try DeviceIdentity.save(id, for: userID) }
+        pendingDevices[userID] = nil
+        guard currentUserID() == userID else { throw RegistrationError.superseded }
         try cache.load(deviceID: id)
         try cache.setDeviceName(name)
+        appsLoadedForDeviceID = id
     }
 
     private func reject(_ operation: String, status: Int) throws -> Never {

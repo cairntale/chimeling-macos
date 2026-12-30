@@ -28,7 +28,9 @@ final class PresenceService {
         let icons = AppIconProvider()
         let cache = RegistrationCache()
         let client = makeClient()
-        let registration = Registration(client: client, cache: cache, icons: icons)
+        let registration = Registration(client: client, cache: cache, icons: icons) {
+            Clerk.shared.user?.id
+        }
         let signedIn = SignInState()
         let filter = FilterStore()
         let runner = ReportRunner(
@@ -117,8 +119,11 @@ final class PresenceService {
             return
         }
         signedIn.value = true
+        let sessionID = Clerk.shared.session?.id
         do {
             try await registration.syncDeviceName()
+        } catch RegistrationError.superseded {
+            guard let sessionID, Clerk.shared.session?.id == sessionID else { return }
         } catch {
             Self.log.warning("device name sync failed: \(error.localizedDescription, privacy: .public)")
             if let error = error as? RegistrationError, case .unauthorized = error {
@@ -152,6 +157,8 @@ final class PresenceService {
         switch result {
         case .success:
             lastError = nil
+        case .failure(.superseded):
+            return
         case .failure(let error):
             if error == .auth {
                 stopReporting()
